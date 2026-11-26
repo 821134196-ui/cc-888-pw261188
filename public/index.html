@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>分片缓存热点与失效竞态对照台</title>
+    <meta name="description"
+      content="并发查询、覆盖写入、失效先于回源返回时的陈旧回填防护，以及更新预热并发限制模拟器。"
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%232a78d6'/%3E%3Ctext x='50' y='70' font-size='54' text-anchor='middle' fill='white' font-family='monospace' font-weight='bold'%3E%23%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="page-header">
+        <div>
+          <p class="eyebrow">Sharded Cache · Origin DB Simulator</p>
+          <h1>分片缓存热点、失效竞态与预热限流对照台</h1>
+          <p class="subtitle">
+            同一批并发查询遇到中途覆盖写入：观察缓存命中、实际回源次数、每个调用读到的版本，以及迟到的旧结果是否被重新回填。
+          </p>
+        </div>
+        <div class="header-badge" aria-label="核心安全条件">
+          <span class="header-badge-dot" aria-hidden="true"></span>
+          <div>
+            <strong>旧版本不得回种</strong>
+            <span>epoch + 版本水位双重提交检查</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="control-card" aria-labelledby="controls-title">
+        <div class="control-heading">
+          <h2 id="controls-title">实验控制</h2>
+          <p>点击主按钮后，页面会并发发起查询，并在首批回源返回前执行覆盖写入与缓存失效。</p>
+        </div>
+
+        <form id="experiment-form" class="controls-grid">
+          <label class="control">
+            <span>热点 Key</span>
+            <input id="input-key" name="key" type="text" value="hot:sku-888" autocomplete="off" />
+          </label>
+
+          <label class="control">
+            <span>并发查询数 <output id="concurrency-value" for="input-concurrency">8</output></span>
+            <input id="input-concurrency" name="concurrency" type="range" min="2" max="24" step="1" value="8" />
+          </label>
+
+          <label class="control">
+            <span>分片数 <output id="shards-value" for="input-shards">4</output></span>
+            <input id="input-shards" name="shards" type="range" min="1" max="12" step="1" value="4" />
+          </label>
+
+          <label class="control">
+            <span>预热并发上限 <output id="warm-concurrency-value" for="input-warm-concurrency">2</output></span>
+            <input
+              id="input-warm-concurrency"
+              name="warmConcurrency"
+              type="range"
+              min="1"
+              max="6"
+              step="1"
+              value="2"
+            />
+          </label>
+
+          <label class="control">
+            <span>查询回源延迟 <output id="source-delay-value" for="input-source-delay">900 ms</output></span>
+            <input id="input-source-delay" name="sourceDelay" type="range" min="200" max="1600" step="50" value="900" />
+          </label>
+
+          <label class="control">
+            <span>写入提前量 <output id="write-delay-value" for="input-write-delay">250 ms</output></span>
+            <input id="input-write-delay" name="writeDelay" type="range" min="0" max="1000" step="50" value="250" />
+          </label>
+
+          <label class="control">
+            <span>预热回源延迟 <output id="warm-delay-value" for="input-warm-delay">520 ms</output></span>
+            <input id="input-warm-delay" name="warmDelay" type="range" min="100" max="1400" step="20" value="520" />
+          </label>
+
+          <label class="control control-wide">
+            <span>覆盖写入内容（可空）</span>
+            <input id="input-value" name="value" type="text" placeholder="例如：双11价 ¥199" autocomplete="off" />
+          </label>
+
+          <div class="button-row">
+            <button id="btn-race" class="btn btn-primary" type="submit" data-testid="run-race">
+              <span class="btn-icon" aria-hidden="true">⚡</span>
+              并发查询 → 中途覆盖写入
+            </button>
+            <button id="btn-query" class="btn" type="button" data-testid="query-only">只发一轮并发查询</button>
+            <button id="btn-write" class="btn" type="button" data-testid="write-warm">覆盖写入并预热</button>
+            <button id="btn-reset" class="btn btn-ghost" type="button" data-testid="reset">重置</button>
+          </div>
+        </form>
+
+        <div id="run-status" class="run-status" role="status" aria-live="polite" data-state="idle">
+          就绪。主实验会自动执行：N 个并发查询 → 等待写入提前量 → 覆盖 + 失效 + 预热 → 两批版本复查。
+        </div>
+      </section>
+
+      <section id="verdict-bar" class="verdict-bar" aria-live="polite" data-testid="global-verdict"></section>
+
+      <main id="lane-grid" class="lane-grid" data-testid="lane-grid"></main>
+
+      <section class="explainer-grid" aria-label="实现说明">
+        <article class="info-card">
+          <h2>竞态为什么会把旧数据“种”回去</h2>
+          <ol>
+            <li>查询未命中，开始回源并读到 v1，但源库延迟较高。</li>
+            <li>覆盖写入提交 v2，随后删除缓存 / 发出失效。</li>
+            <li>v1 的回源结果最后才返回。朴素实现执行无条件 <code>cache.set(k, v1)</code>。</li>
+            <li>后续查询命中 v1，直到 TTL 或下一次失效。</li>
+          </ol>
+        </article>
+        <article class="info-card">
+          <h2>目标方案的提交检查</h2>
+          <p>
+            每次回源开始时记录 key 的 <strong>epoch</strong>。失效会推进 epoch 和已失效最高版本
+            <strong>watermark</strong>。回源返回后，在同一个同步临界区检查：
+          </p>
+          <pre><code>epoch 未变化
+row.version &gt;= invalidationWatermark
+row.version &gt;= cached.version</code></pre>
+          <p>任一条件不满足就丢弃结果并计入“陈旧回填拦截”，不会覆盖新一代缓存。</p>
+        </article>
+        <article class="info-card">
+          <h2>热点与预热并发</h2>
+          <p>
+            同一 epoch 的并发 miss 由 key 级 singleflight 合并为一次回源；失效后的预热属于新 epoch，不会加入旧回源。
+            更新可预热多个关联 key，但所有预热任务经过信号量，活跃数永远不超过配置上限。
+          </p>
+        </article>
+      </section>
+
+      <footer class="page-footer">
+        <span>零第三方依赖 · Node 内置 HTTP 服务 · 核心逻辑可在浏览器与 <code>node --test</code> 中复用</span>
+      </footer>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

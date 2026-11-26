@@ -1,0 +1,15 @@
+{
+  "name": "sharded-cache-race-simulator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "分片缓存、本地源库、失效竞态与预热并发限制的对照模拟器",
+  "scripts": {
+    "start": "node server.js",
+    "demo": "node scripts/demo.mjs",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
